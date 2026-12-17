@@ -2,53 +2,75 @@ name: Build
 
 on:
   push:
-    branches: ["main"]
-    tags: ["*"]
+    branches: [main]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
-    branches: ["main"]
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  KO_DOCKER_REPO: us-docker.pkg.dev/every-oss/broadcaster/server
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          go-version: "1.24"
-
-      - name: Set up Ko
-        uses: ko-build/setup-ko@v0.9
-
-      - name: Authenticate to GCP
-        uses: "google-github-actions/auth@v2"
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          credentials_json: ${{ secrets.GCP_CREDENTIALS }}
-
-      - name: "Set up Cloud CLI"
-        uses: "google-github-actions/setup-gcloud@v2"
-
-      - name: "Docker authentication"
-        run: "gcloud auth configure-docker us-docker.pkg.dev"
-
+          go-version-file: go.mod
       - name: Test
         run: go test -v ./...
+      - uses: ko-build/setup-ko@d006021bd0c28d1ce33a07e7943d48b079944c8d # v0.9
+        with:
+          version: v0.19.2
+      - name: Build without publishing
+        run: ko build --bare --platform=linux/amd64 --push=false --oci-layout-path=broadcaster-image ./cmd/broadcaster
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'push'
+        with:
+          name: broadcaster-image
+          path: broadcaster-image/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
 
-      - name: Determine image tag
-        id: tagger
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG=${GITHUB_REF#refs/tags/}
-          else
-            TAG="prev-$(git rev-parse --short HEAD)"
-          fi
-
-          echo "TAG=$TAG" >> $GITHUB_ENV
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Build
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    environment: publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: broadcaster-image
+          path: broadcaster-image
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: every-oss
+          workload_identity_provider: projects/673681396126/locations/global/workloadIdentityPools/continuous-integration/providers/delivery
+          service_account: broadcaster-publisher@every-oss.iam.gserviceaccount.com
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Publish Broadcaster
         env:
-          KO_DOCKER_REPO: us-docker.pkg.dev/every-oss/broadcaster/server
-        run: ko build --bare --tags="${TAG},latest" ./cmd/broadcaster
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$ACCESS_TOKEN" | skopeo login -u oauth2accesstoken --password-stdin us-docker.pkg.dev
+          unset ACCESS_TOKEN
+          tag="prev-${GITHUB_SHA:0:7}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          for destination in "$tag" latest; do
+            skopeo copy --retry-times 3 oci:broadcaster-image "docker://${KO_DOCKER_REPO}:${destination}"
+          done
